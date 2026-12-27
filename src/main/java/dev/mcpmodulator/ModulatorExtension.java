@@ -88,9 +88,18 @@ public final class ModulatorExtension implements BurpExtension, AutoCloseable {
         for (var entry : headers.entrySet()) request = request.withHeader(entry.getKey(), entry.getValue());
         return request.withBody(ByteArray.byteArray(body.getBytes(StandardCharsets.UTF_8)));
     }
+    static final class StreamingResponseException extends IOException {
+        StreamingResponseException(RuntimeException cause) { super("Burp received a streaming HTTP response", cause); }
+    }
     HttpTransport.Reply send(URI endpoint, Map<String, String> headers, String body) throws IOException {
-        HttpRequestResponse pair = api.http().sendRequest(request(endpoint, headers, body),
-                RequestOptions.requestOptions().withResponseTimeout(65000).withRedirectionMode(RedirectionMode.NEVER));
+        HttpRequestResponse pair;
+        try {
+            pair = api.http().sendRequest(request(endpoint, headers, body),
+                    RequestOptions.requestOptions().withResponseTimeout(65000).withRedirectionMode(RedirectionMode.NEVER));
+        } catch (RuntimeException e) {
+            if ("Streaming response received".equals(e.getMessage())) throw new StreamingResponseException(e);
+            throw e;
+        }
         if (!pair.hasResponse()) throw new IOException("No HTTP response from " + endpoint);
         Map<String, String> responseHeaders = new LinkedHashMap<>();
         pair.response().headers().forEach(h -> responseHeaders.put(h.name(), h.value()));

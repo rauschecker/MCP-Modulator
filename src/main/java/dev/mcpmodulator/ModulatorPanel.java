@@ -19,7 +19,8 @@ import java.util.List;
 final class ModulatorPanel extends JPanel {
     private final ModulatorExtension extension;
     private final JTextField url = new JTextField("http://127.0.0.1:8000/mcp", 40);
-    private final JComboBox<String> mode = new JComboBox<>(new String[]{"Streamable HTTP", "Legacy SSE", "stdio"});
+    private final JComboBox<String> mode = new JComboBox<>(new String[]{
+            "Streamable HTTP", "Streamable HTTP (streaming bridge)", "Legacy SSE", "stdio"});
     private final JComboBox<String> authMode = new JComboBox<>(new String[]{"None", "Bearer token", "Basic"});
     private final JTextField username = new JTextField(12);
     private final JPasswordField secret = new JPasswordField(20);
@@ -335,10 +336,21 @@ final class ModulatorPanel extends JPanel {
         status("Connecting...");
         extension.submit(() -> open(selectedMode, target, auth, arguments));
     }
-    private void open(String mode, String target, Map<String, String> auth, List<String> arguments) throws Exception {
+    void open(String mode, String target, Map<String, String> auth, List<String> arguments) throws Exception {
+        try {
+            openOnce(mode, target, auth, arguments);
+        } catch (ModulatorExtension.StreamingResponseException e) {
+            if (!mode.equals("Streamable HTTP")) throw e;
+            extension.log("Burp cannot buffer the MCP streaming response; reconnecting via the streaming HTTP bridge. "
+                    + "Upstream requests will bypass Burp's HTTP stack.");
+            openOnce("Streamable HTTP (streaming bridge)", target, auth, arguments);
+        }
+    }
+    private void openOnce(String mode, String target, Map<String, String> auth, List<String> arguments) throws Exception {
         Protocol.Transport connection = switch (mode) {
             case "stdio" -> new StdioTransport(arguments, extension::error, extension::log);
             case "Legacy SSE" -> new SseTransport(Protocol.httpUri(target), auth, extension::error);
+            case "Streamable HTTP (streaming bridge)" -> new StreamingHttpTransport(Protocol.httpUri(target), auth);
             default -> new HttpTransport(Protocol.httpUri(target), auth, extension::send);
         };
         Bridge bridge = null;
@@ -358,6 +370,7 @@ final class ModulatorPanel extends JPanel {
             retained = true;
             extension.track(endpoint);
             SwingUtilities.invokeLater(() -> {
+                this.mode.setSelectedItem(mode);
                 protocol = client;
                 transport = connection;
                 draftEntry = null;

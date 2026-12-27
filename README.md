@@ -50,6 +50,7 @@ inspect results and reproduce findings.
 | Transport | Behavior |
 |---|---|
 | Streamable HTTP | Native Burp POST requests; captures `Mcp-Session-Id`, sends negotiated `MCP-Protocol-Version`, accepts JSON or finite SSE responses. |
+| Streamable HTTP (streaming bridge) | Uses Java HTTP for upstream POSTs and a loopback bridge for Burp. Reads an SSE response as soon as its matching JSON-RPC result arrives, even if the stream remains open. |
 | Legacy SSE | Maintains a Java HTTP SSE connection, consumes the server-advertised same-origin message endpoint, and correlates asynchronous responses. |
 | stdio | Launches a local command without a shell; exchanges UTF-8 newline-delimited JSON. stderr is sent to extension output. |
 
@@ -59,27 +60,36 @@ For stdio enter a **JSON array of executable and arguments**, for example:
 ["C:\\path\\to\\node.exe", "C:\\path\\to\\server.js", "--option", "value"]
 ```
 
-Legacy SSE and stdio use a random-path, IPv4-loopback-only HTTP bridge so Burp
+The streaming HTTP bridge, legacy SSE and stdio use a random-path, IPv4-loopback-only HTTP bridge so Burp
 can send ordinary JSON requests through Repeater and Scanner. Responses are
 returned on the exact initiating HTTP exchange. Original JSON-RPC IDs are retained;
-different IDs can be concurrent, while repeated in-flight IDs are queued to avoid
-cross-associating scan payloads and responses. A response timeout poisons the
-channel, requiring reconnection, rather than risk associating a late response with
-another request. Bridge failures are explicit HTTP 502 responses.
+different IDs can be concurrent. For legacy SSE and stdio, repeated in-flight IDs
+are queued to avoid cross-associating scan payloads and responses. Their response
+timeouts poison the channel, requiring reconnection, rather than risk associating a
+late response with another request. Bridge failures are explicit HTTP 502 responses.
 
-For timing-sensitive scans over bridges, set Burp's scan resource pool to
+For timing-sensitive scans over legacy SSE or stdio bridges, set Burp's scan resource pool to
 **one concurrent request**: queueing repeated IDs can otherwise distort timings.
 Keep bridge connections loaded until scans and evidence replay are finished.
-Transport-level SSE/stdio traffic is Java/process I/O rather than native Burp
-HTTP; the loopback exchange is the Scanner evidence and contains the JSON payload
+Transport-level streaming HTTP/SSE/stdio traffic is Java/process I/O rather than native Burp
+HTTP and does not use Burp's upstream proxy or TLS settings; the loopback exchange is
+the Scanner evidence and contains the JSON payload
 and correlated result, not a byte-for-byte capture of the underlying SSE frames.
 Bridge paths are local capabilities, not protection against other local processes.
 
-Streamable HTTP SSE responses must finish for Burp to deliver them; a server that
-keeps a POST event stream open indefinitely can hit the 65-second HTTP timeout.
+If Burp reports `Streaming response received` during connection in native
+Streamable HTTP mode, the extension reconnects using the streaming HTTP bridge
+and shows the selected mode. This starts a new session and repeats initialization
+and catalog listing; no tool is executed automatically. You can also select
+**Streamable HTTP (streaming bridge)** directly. The bridge closes
+each upstream SSE response after receiving the matching result; it does not support
+server-to-client requests on that stream. Native Streamable HTTP SSE responses must
+finish for Burp to deliver them; a server that keeps a POST event stream open
+indefinitely can hit the 65-second HTTP timeout.
 Legacy SSE maintains its event stream separately. There is no automatic session
 reinitialization, reconnect/resume, server-side session DELETE, or server-to-client
-sampling/elicitation support; unsupported server requests receive method-not-found.
+sampling/elicitation support. Legacy SSE and stdio respond to unsupported server
+requests with method-not-found.
 
 ## Vulnerable Demo MCP Server
 

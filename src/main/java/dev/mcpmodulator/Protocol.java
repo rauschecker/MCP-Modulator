@@ -20,6 +20,7 @@ public final class Protocol {
         String exchange(String body) throws Exception;
         URI endpoint();
         default Map<String, String> headers() { return Map.of(); }
+        default void protocolVersion(String version) { }
         @Override void close();
     }
 
@@ -48,7 +49,7 @@ public final class Protocol {
         String negotiated = initialization.get("protocolVersion").getAsString();
         if (!Set.of("2024-11-05", VERSION, "2025-06-18", "2025-11-25").contains(negotiated))
             throw new IOException("Unsupported negotiated MCP version: " + negotiated);
-        if (transport instanceof HttpTransport http) http.protocolVersion(negotiated);
+        transport.protocolVersion(negotiated);
         capabilities = initialization.getAsJsonObject("capabilities");
         if (capabilities == null) throw new IOException("Initialize response is missing capabilities");
         transport.exchange(JSON.toJson(message("notifications/initialized", new JsonObject(), null)));

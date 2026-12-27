@@ -1,5 +1,18 @@
+# Build outputs and downloaded dependencies
 build/
+/target/
 .deps/
+*.class
+
+# Local diagnostics
 *.log
+*.hprof
+
+# IDE-generated files
 .idea/
 *.iml
+/out/
+
+# OS metadata
+.DS_Store
+Thumbs.db

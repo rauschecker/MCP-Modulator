@@ -25,7 +25,7 @@ public final class HttpTransport implements Protocol.Transport {
         this.auth = Map.copyOf(auth);
         this.sender = sender;
     }
-    public void protocolVersion(String version) { this.version = version; }
+    @Override public void protocolVersion(String version) { this.version = version; }
     @Override public URI endpoint() { return endpoint; }
     @Override public Map<String, String> headers() {
         Map<String, String> headers = new LinkedHashMap<>(auth);
@@ -39,7 +39,7 @@ public final class HttpTransport implements Protocol.Transport {
         Reply reply = sender.send(endpoint, headers(), body);
         if (reply.status() < 200 || reply.status() >= 300)
             throw new IOException("HTTP " + reply.status() + " from " + endpoint
-                    + (reply.header("WWW-Authenticate") == null ? "" : " (authentication required; see HTTP history)"));
+                    + (reply.header("WWW-Authenticate") == null ? "" : " (authentication required)"));
         String next = reply.header("Mcp-Session-Id");
         if (next != null) session = next;
         return reply.body();

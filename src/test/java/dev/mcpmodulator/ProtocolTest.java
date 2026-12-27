@@ -19,6 +19,7 @@ import java.awt.Container;
 import java.awt.Graphics;
 import java.awt.image.BufferedImage;
 import java.io.*;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
 import java.net.*;
 import java.net.http.HttpClient;
@@ -35,6 +36,7 @@ public final class ProtocolTest {
     public static void main(String[] args) throws Exception {
         if (args.length > 0 && args[0].equals("stdio-server")) { stdioServer(); return; }
         protocolAndHttp();
+        streamingHttpBridge();
         demoRoundTrip();
         sqlInjectionRoundTrip();
         sseCorrelationAndBridge();
@@ -176,6 +178,7 @@ public final class ProtocolTest {
                     case "httpRequestFromUrl" -> requestStub((String) args[0], "");
                     case "byteArray" -> bytesStub((byte[]) args[0]);
                     case "auditConfiguration" -> LoaderSmokeTest.mock(AuditConfiguration.class);
+                    case "requestOptions" -> LoaderSmokeTest.mock(burp.api.montoya.http.RequestOptions.class);
                     default -> throw new UnsupportedOperationException(method.getName());
                 }));
     }
@@ -398,6 +401,169 @@ public final class ProtocolTest {
             disabled.addProperty("name", "lookup_user");
             check(protocol.call("tools/call", disabled).get("isError").getAsBoolean(), "SQL tool disabled by default");
         } finally { server.stop(0); }
+    }
+
+    private static void streamingHttpBridge() throws Exception {
+        ExecutorService workers = Executors.newVirtualThreadPerTaskExecutor();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        CountDownLatch releaseStreams = new CountDownLatch(1);
+        AtomicInteger streamed = new AtomicInteger();
+        AtomicInteger initializations = new AtomicInteger();
+        List<Throwable> errors = new CopyOnWriteArrayList<>();
+        server.setExecutor(workers);
+        server.createContext("/mcp", exchange -> {
+            try (exchange) {
+                if (!"Bearer fixture".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    exchange.getResponseHeaders().set("WWW-Authenticate", "Bearer");
+                    exchange.sendResponseHeaders(401, -1);
+                    return;
+                }
+                JsonObject request = JsonParser.parseString(new String(exchange.getRequestBody().readAllBytes(),
+                        StandardCharsets.UTF_8)).getAsJsonObject();
+                String method = request.get("method").getAsString();
+                if (method.equals("initialize")) {
+                    initializations.incrementAndGet();
+                    exchange.getResponseHeaders().set("Mcp-Session-Id", "stream-session");
+                    exchange.getResponseHeaders().set("Content-Type", "application/json");
+                    byte[] response = reply(request, JsonParser.parseString(
+                            "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}").getAsJsonObject())
+                            .getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, response.length);
+                    exchange.getResponseBody().write(response);
+                    return;
+                }
+                check("stream-session".equals(exchange.getRequestHeaders().getFirst("Mcp-Session-Id")),
+                        "streaming HTTP session header");
+                check("2025-03-26".equals(exchange.getRequestHeaders().getFirst("MCP-Protocol-Version")),
+                        "streaming HTTP version header");
+                if (method.equals("notifications/initialized")) {
+                    exchange.sendResponseHeaders(202, -1);
+                    return;
+                }
+                JsonObject result;
+                if (method.equals("tools/list"))
+                    result = JsonParser.parseString("{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}")
+                            .getAsJsonObject();
+                else {
+                    result = new JsonObject();
+                    result.add("echo", request.getAsJsonObject("params").get("value"));
+                }
+                exchange.getResponseHeaders().set("Content-Type", "text/event-stream; charset=utf-8");
+                exchange.sendResponseHeaders(200, 0);
+                String frames = ": keepalive\n\n"
+                        + "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
+                        + "data: {\"jsonrpc\":\"2.0\",\"id\":\"unrelated\",\"result\":{}}\n\n"
+                        + "event: message\ndata: " + reply(request, result).replace("\n", "") + "\n\n";
+                streamed.incrementAndGet();
+                exchange.getResponseBody().write(frames.getBytes(StandardCharsets.UTF_8));
+                exchange.getResponseBody().flush();
+                releaseStreams.await(10, TimeUnit.SECONDS);
+            } catch (Exception | AssertionError e) { errors.add(e); }
+        });
+        server.start();
+        URI endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/mcp");
+        try (StreamingHttpTransport transport = new StreamingHttpTransport(endpoint, Map.of("Authorization", "Bearer fixture"));
+             Bridge bridge = new Bridge(transport, errors::add);
+             HttpClient client = HttpClient.newHttpClient()) {
+            Future<?> connected = workers.submit(() -> {
+                try {
+                    Protocol protocol = new Protocol(transport);
+                    protocol.initialize();
+                    check(protocol.catalog().size() == 1, "streaming HTTP catalog");
+                } catch (Exception e) { throw new CompletionException(e); }
+            });
+            connected.get(5, TimeUnit.SECONDS);
+            CompletableFuture<HttpResponse<String>> first = post(client, bridge.endpoint(), request("replay", "first"));
+            CompletableFuture<HttpResponse<String>> second = post(client, bridge.endpoint(), request("replay", "second"));
+            checkEcho(first.get(5, TimeUnit.SECONDS), "replay", "first");
+            checkEcho(second.get(5, TimeUnit.SECONDS), "replay", "second");
+            check(streamed.get() == 3 && initializations.get() == 1,
+                    "open SSE streams complete without retrying initialization");
+            try (StreamingHttpTransport unauthorized = new StreamingHttpTransport(endpoint, Map.of())) {
+                expectFailure(() -> unauthorized.exchange(request("unauthorized", "payload")), "401");
+            }
+            automaticStreamingFallback(endpoint, initializations);
+        } finally {
+            releaseStreams.countDown();
+            server.stop(0);
+            workers.shutdownNow();
+        }
+        check(errors.isEmpty(), "streaming HTTP fixture errors: " + errors);
+    }
+
+    private static void automaticStreamingFallback(URI endpoint, AtomicInteger initializations) throws Exception {
+        MontoyaObjectFactory previous = ObjectFactoryLocator.FACTORY;
+        ObjectFactoryLocator.FACTORY = requestFactory();
+        List<String> nativeMethods = new CopyOnWriteArrayList<>();
+        AtomicReference<String> failure = new AtomicReference<>("Streaming response received");
+        var http = (burp.api.montoya.http.Http) Proxy.newProxyInstance(
+                burp.api.montoya.http.Http.class.getClassLoader(), new Class<?>[]{burp.api.montoya.http.Http.class},
+                (proxy, method, args) -> {
+                    if (!method.getName().equals("sendRequest")) throw new UnsupportedOperationException(method.getName());
+                    var request = (burp.api.montoya.http.message.requests.HttpRequest) args[0];
+                    JsonObject message = JsonParser.parseString(request.bodyToString()).getAsJsonObject();
+                    String name = message.get("method").getAsString();
+                    nativeMethods.add(name);
+                    if (name.equals("tools/list")) throw new RuntimeException(failure.get());
+                    String body = name.equals("initialize") ? reply(message, JsonParser.parseString(
+                            "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}").getAsJsonObject()) : "";
+                    return responseStub(name.equals("initialize") ? 200 : 202, body);
+                });
+        MontoyaApi delegate = LoaderSmokeTest.mock(MontoyaApi.class);
+        MontoyaApi api = (MontoyaApi) Proxy.newProxyInstance(MontoyaApi.class.getClassLoader(),
+                new Class<?>[]{MontoyaApi.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("http")) return http;
+                    try { return method.invoke(delegate, args); }
+                    catch (InvocationTargetException e) { throw e.getCause(); }
+                });
+        AtomicReference<ModulatorExtension> extension = new AtomicReference<>();
+        AtomicReference<ModulatorPanel> panel = new AtomicReference<>();
+        try {
+            SwingUtilities.invokeAndWait(() -> {
+                ModulatorExtension instance = new ModulatorExtension();
+                extension.set(instance);
+                instance.initialize(api);
+                panel.set((ModulatorPanel) LoaderSmokeTest.implementationTab);
+            });
+            int before = initializations.get();
+            panel.get().open("Streamable HTTP", endpoint.toString(), Map.of("Authorization", "Bearer fixture"), List.of());
+            SwingUtilities.invokeAndWait(() -> {});
+            SwingUtilities.invokeAndWait(() -> {});
+            var mode = ModulatorPanel.class.getDeclaredField("mode");
+            mode.setAccessible(true);
+            check(((JComboBox<?>) mode.get(panel.get())).getSelectedItem().equals("Streamable HTTP (streaming bridge)"),
+                    "streaming failure selects bridge mode");
+            var transport = ModulatorPanel.class.getDeclaredField("transport");
+            transport.setAccessible(true);
+            check(transport.get(panel.get()) instanceof StreamingHttpTransport && initializations.get() == before + 1,
+                    "native catalog streaming failure reconnects via bridge");
+            check(nativeMethods.equals(List.of("initialize", "notifications/initialized", "tools/list")),
+                    "native fallback occurs during catalog without executing a tool");
+            failure.set("other failure");
+            expectFailure(() -> panel.get().open("Streamable HTTP", endpoint.toString(),
+                    Map.of("Authorization", "Bearer fixture"), List.of()), "other failure");
+            check(initializations.get() == before + 1, "unrelated native failures do not trigger fallback");
+        } finally {
+            SwingUtilities.invokeAndWait(() -> { if (extension.get() != null) extension.get().close(); });
+            ObjectFactoryLocator.FACTORY = previous;
+        }
+    }
+
+    private static HttpRequestResponse responseStub(int status, String body) {
+        var responseType = burp.api.montoya.http.message.responses.HttpResponse.class;
+        var response = responseType.cast(Proxy.newProxyInstance(responseType.getClassLoader(),
+                new Class<?>[]{responseType}, (proxy, method, args) -> switch (method.getName()) {
+                    case "headers" -> List.of();
+                    case "statusCode" -> (short) status;
+                    case "body" -> bytesStub(body.getBytes(StandardCharsets.UTF_8));
+                    default -> throw new UnsupportedOperationException(method.getName());
+                }));
+        return HttpRequestResponse.class.cast(Proxy.newProxyInstance(HttpRequestResponse.class.getClassLoader(),
+                new Class<?>[]{HttpRequestResponse.class}, (proxy, method, args) -> switch (method.getName()) {
+                    case "hasResponse" -> true;
+                    case "response" -> response;
+                    default -> throw new UnsupportedOperationException(method.getName());
+                }));
     }
 
     private static HttpTransport httpTransport(HttpClient http, URI endpoint) {
